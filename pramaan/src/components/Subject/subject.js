@@ -75,6 +75,7 @@ import Form1004D from './2.6/1004D';
 import Version1 from './Version1/Version1';
 import ECR from './ECR';
 import PhotosGallerySection from './components/PhotosGallerySection';
+import AppraisalGuardAuditSection from './components/AppraisalGuardAuditSection';
 import { EditableField, GridInfoCard } from './components/FormComponents';
 import StateRequirementCheck, { STATE_REQUIREMENTS_PROMPT } from '../check/StateRequirementCheck';
 import UnpaidOkCheck, { UNPAID_OK_PROMPT } from '../check/UnpaidOkCheck';
@@ -129,6 +130,9 @@ function Subject({ defaultFormType }) {
   const activeTheme = useTheme();
   const location = useLocation();
   const [data, setData] = useState({});
+  const [appraisalGuardResult, setAppraisalGuardResult] = useState(null);
+  const [appraisalGuardLoading, setAppraisalGuardLoading] = useState(false);
+  const [appraisalGuardError, setAppraisalGuardError] = useState('');
   const cleanDisplayJson = useMemo(() => getCleanDisplayJson(data), [data]);
   const [rawSectionFilter, setRawSectionFilter] = useState('ALL');
   const [rawSearchQuery, setRawSearchQuery] = useState('');
@@ -4173,6 +4177,7 @@ function Subject({ defaultFormType }) {
     { id: 'appraiser-section', title: 'Certification', category: 'CERTIFICATION', icon: <VerifiedUserIcon /> },
     { id: 'uspap-identification-section', title: 'USPAP / Report Identification', category: 'USPAP_IDENTIFICATION', icon: <VerifiedUserIcon /> },
     { id: 'map-sketch-exhibits-section', title: 'Map & Sketch Analysis', category: 'MAP_SKETCH_ANALYSIS', icon: <MapIcon /> },
+    { id: 'appraisal-guard-audit-section', title: 'AppraisalGuard Audit', icon: <FactCheckIcon /> },
     { id: 'photos-exhibits-section', title: 'Photos & Exhibits', category: 'EXTRACTED_PHOTOS', icon: <PhotoLibraryIcon /> },
     { id: 'raw-output', title: 'Raw Output', icon: <CodeIcon /> },
   ], [engagementLetterFile, selectedFormType]);
@@ -5792,11 +5797,46 @@ function Subject({ defaultFormType }) {
     }
   };
 
+  const handleAppraisalGuardAudit = async (overrideFile = null) => {
+    const targetFile = overrideFile || activeReportFile;
+    if (!targetFile) return;
+
+    setAppraisalGuardLoading(true);
+    setAppraisalGuardError('');
+    try {
+      const formData = new FormData();
+      formData.append('file', targetFile);
+      formData.append('include_images', 'true');
+      formData.append('include_excel', 'true');
+
+      const altPdf =
+        xmlFile && selectedFile && xmlFile !== selectedFile
+          ? (selectedFile.name?.toLowerCase().endsWith('.pdf') ? selectedFile : null)
+          : null;
+      if (altPdf && targetFile !== altPdf) {
+        formData.append('companion_pdf', altPdf);
+      }
+
+      const response = await fetch(`${API_BASE_URL}/api/appraisal-guard-audit/`, {
+        method: 'POST',
+        body: formData,
+      });
+      const result = await response.json();
+      if (!response.ok || result.status === 'error') {
+        throw new Error(result.message || result.error || 'AppraisalGuard audit failed.');
+      }
+      setAppraisalGuardResult(result);
+    } catch (err) {
+      setAppraisalGuardError(err?.message || 'AppraisalGuard audit failed.');
+    } finally {
+      setAppraisalGuardLoading(false);
+    }
+  };
+
   const triggerAutoRequirementChecks = async (activeFile, extractedData, formType) => {
     if (!activeFile) return;
 
-    // Run State, Client, Escalation, and FHA checks sequentially with a short pause
-    // to prevent server-side socket contention / Broken pipe on single-threaded dev server
+    // Run State, Client, Escalation, FHA, and AppraisalGuard audits sequentially
     try {
       await handleStateRequirementCheck(true, activeFile, extractedData, formType);
       await new Promise(res => setTimeout(res, 250));
@@ -5817,6 +5857,9 @@ function Subject({ defaultFormType }) {
         await new Promise(res => setTimeout(res, 250));
         await handleFhaCheck(true, activeFile, extractedData, formType);
       }
+
+      await new Promise(res => setTimeout(res, 250));
+      await handleAppraisalGuardAudit(activeFile);
     } catch (err) {
       console.error("Auto requirement checks error:", err);
     }
@@ -6299,6 +6342,7 @@ function Subject({ defaultFormType }) {
           { id: 'anticipated-sales-price-section', title: 'Anticipated Sales Price', category: 'ANTICIPATED_SALES_PRICE', icon: <AttachMoneyIcon /> },
           { id: 'certifications-section', title: 'Appraiser & Certification', category: 'CERTIFICATION', icon: <VerifiedUserIcon /> },
           { id: 'map-sketch-exhibits-section', title: 'Map & Sketch Analysis', category: 'MAP_SKETCH_ANALYSIS', icon: <MapIcon /> },
+          { id: 'appraisal-guard-audit-section', title: 'AppraisalGuard Audit', icon: <FactCheckIcon /> },
           { id: 'photos-exhibits-section', title: 'Photos & Exhibits', category: 'EXTRACTED_PHOTOS', icon: <PhotoLibraryIcon /> }
         ];
       case '1004':
@@ -6324,6 +6368,7 @@ function Subject({ defaultFormType }) {
           { id: 'reconciliation', title: 'Reconciliation', category: 'RECONCILIATION', icon: <BalanceIcon /> },
           { id: 'certifications', title: 'Certifications', category: 'CERTIFICATION', icon: <VerifiedUserIcon /> },
           { id: 'map-sketch-exhibits-section', title: 'Map & Sketch Analysis', category: 'MAP_SKETCH_ANALYSIS', icon: <MapIcon /> },
+          { id: 'appraisal-guard-audit-section', title: 'AppraisalGuard Audit', icon: <FactCheckIcon /> },
           { id: 'photos-exhibits-section', title: 'Photos & Exhibits', category: 'EXTRACTED_PHOTOS', icon: <PhotoLibraryIcon /> }
         ];
       case '1025':
@@ -6339,7 +6384,7 @@ function Subject({ defaultFormType }) {
         visibleSectionIds = baseSections.filter(id => !['comparable-rental-data', 'subject-rent-schedule', 'improvements-section', 'site-section', 'pud-info-section', 'sales-history-section'].includes(id));
         break;
       case '1007':
-        visibleSectionIds = ['subject-info', 'rent-schedule-section', 'rent-schedule-reconciliation-section', 'appraiser-section', 'map-sketch-exhibits-section', 'photos-exhibits-section', 'raw-output'];
+        visibleSectionIds = ['subject-info', 'rent-schedule-section', 'rent-schedule-reconciliation-section', 'appraiser-section', 'map-sketch-exhibits-section', 'appraisal-guard-audit-section', 'photos-exhibits-section', 'raw-output'];
         break;
       case '1004 + 1007':
         visibleSectionIds = baseSections.filter(id => !['comparable-rental-data', 'subject-rent-schedule', 'project-site-section', 'prior-sale-history-section', 'project-info-section', 'project-analysis-section', 'unit-descriptions-section'].includes(id));
@@ -8082,6 +8127,15 @@ function Subject({ defaultFormType }) {
                 error={promptAnalysisError}
                 submittedPrompt={submittedPrompt}
                 onAddendumRevisionButtonClick={() => setAddendumRevisionLangDialogOpen(true)}
+              />
+
+              <AppraisalGuardAuditSection
+                id="appraisal-guard-audit-section"
+                auditResult={appraisalGuardResult}
+                loading={appraisalGuardLoading}
+                error={appraisalGuardError}
+                onRunAudit={() => handleAppraisalGuardAudit(null)}
+                hasUploadedFile={Boolean(activeReportFile)}
               />
 
               <PhotosGallerySection

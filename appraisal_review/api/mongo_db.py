@@ -1,8 +1,12 @@
 import os
+import re
+import json
 import uuid
 import logging
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit, parse_qsl, urlencode
 import pymongo
 from pymongo.errors import PyMongoError
 
@@ -21,6 +25,108 @@ MONGO_URI = os.environ.get(
 
 _mongo_client = None
 
+
+def _resolve_srv_via_windows_dns(uri):
+    """
+    Resolves a mongodb+srv:// URI via Windows' native DNS client (Resolve-DnsName)
+    when dnspython's direct port-53 DNS lookups time out (e.g. behind VPN/DoH/firewall).
+    Returns a standard mongodb:// replica-set URI, or None if resolution fails.
+    """
+    if os.name != "nt" or not uri.startswith("mongodb+srv://"):
+        return None
+
+    parts = urlsplit(uri)
+    netloc = parts.netloc
+    if "@" in netloc:
+        userinfo, host = netloc.rsplit("@", 1)
+    else:
+        userinfo, host = "", netloc
+    host = host.split(":", 1)[0].strip()
+
+    if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+        return None
+
+    def _run_ps_json(ps_cmd):
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            if res.stderr.strip():
+                logger.warning(f"Windows DNS query failed ({res.returncode}): {res.stderr.strip()}")
+            return None
+        return json.loads(res.stdout.strip())
+
+    srv_cmd = (
+        f"@(Resolve-DnsName -Name '_mongodb._tcp.{host}' -Type SRV -ErrorAction Stop "
+        f"| Where-Object {{ $_.NameTarget }} | Select-Object NameTarget, Port) "
+        f"| ConvertTo-Json -Compress"
+    )
+    txt_cmd = (
+        f"@(Resolve-DnsName -Name '{host}' -Type TXT -ErrorAction SilentlyContinue "
+        f"| Where-Object {{ $_.Strings }} | ForEach-Object {{ $_.Strings -join '' }}) "
+        f"| ConvertTo-Json -Compress"
+    )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            srv_fut = pool.submit(_run_ps_json, srv_cmd)
+            txt_fut = pool.submit(_run_ps_json, txt_cmd)
+            srv_records = srv_fut.result() or []
+            txt_records = txt_fut.result() or []
+    except Exception as exc:
+        logger.warning(f"Windows DNS SRV fallback failed: {exc}")
+        return None
+
+    if isinstance(srv_records, dict):
+        srv_records = [srv_records]
+
+    hosts = []
+    for rec in srv_records:
+        target = str(rec.get("NameTarget") or "").rstrip(".")
+        port = rec.get("Port") or 27017
+        if target:
+            hosts.append(f"{target}:{port}")
+    if not hosts:
+        return None
+
+    # Merge query params: ssl=true default -> TXT params -> original URI params
+    query_params = {"ssl": "true"}
+    if isinstance(txt_records, str):
+        txt_records = [txt_records]
+    for txt_val in txt_records:
+        for k, v in parse_qsl(str(txt_val), keep_blank_values=True):
+            query_params[k] = v
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        query_params[k] = v
+
+    auth_prefix = f"{userinfo}@" if userinfo else ""
+    path = parts.path or "/"
+    return f"mongodb://{auth_prefix}{','.join(hosts)}{path}?{urlencode(query_params)}"
+
+
+def _get_effective_mongo_uri():
+    """
+    Returns MONGO_URI, falling back to OS-resolved direct mongodb:// hosts on Windows
+    when dnspython SRV resolution times out on port 53.
+    """
+    if os.name == "nt" and MONGO_URI.startswith("mongodb+srv://"):
+        try:
+            import dns.resolver
+            host = urlsplit(MONGO_URI).netloc.rsplit("@", 1)[-1].split(":", 1)[0]
+            resolver = dns.resolver.Resolver()
+            resolver.lifetime = 2.0
+            resolver.resolve(f"_mongodb._tcp.{host}", "SRV")
+        except Exception as dns_err:
+            logger.warning(f"dnspython SRV lookup failed ({dns_err}); trying Windows DNS fallback...")
+            resolved_uri = _resolve_srv_via_windows_dns(MONGO_URI)
+            if resolved_uri:
+                return resolved_uri
+    return MONGO_URI
+
+
 def get_mongo_client():
     """
     Returns a singleton MongoClient with robust connection and timeout settings.
@@ -28,8 +134,9 @@ def get_mongo_client():
     global _mongo_client
     if _mongo_client is None:
         try:
+            effective_uri = _get_effective_mongo_uri()
             _mongo_client = pymongo.MongoClient(
-                MONGO_URI,
+                effective_uri,
                 serverSelectionTimeoutMS=10000,
                 connectTimeoutMS=10000,
                 socketTimeoutMS=30000,

@@ -2165,3 +2165,108 @@ def extract_hud_ocr_view(request):
             "status": "error",
             "detail": str(exc),
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def appraisal_guard_audit_view(request):
+    """
+    Runs the full AppraisalGuard audit suite on an uploaded XML or PDF report:
+    - Photo & Label extraction, Missing Label / Missing Photo detection, Laplacian blur/brightness
+    - OpenCV Blank Page detection (including TEMPLATE_HEADER_ONLY_BLANK)
+    - Subject-only Basement Grid (rr/br/ba/o + sqft) & Garage & Subject Front/Rear/Street groups
+    - Building Sketch Canvas, Improvements Section & Sales Grid Multi-Source Reconciliation
+    - Styled Excel (.xlsx) workbook export
+    """
+    from .appraisal_guard import run_appraisal_guard_audit
+
+    uploaded_file = request.FILES.get("file") or request.FILES.get("pdf_file") or request.FILES.get("xml_file")
+    companion_file = request.FILES.get("companion_pdf") or request.FILES.get("pdf")
+    file_path = request.data.get("file_path") or request.data.get("path")
+    if file_path:
+        fp_str = str(file_path).strip()
+        file_path = None if (not fp_str or fp_str.upper() in ("N/A", "NONE", "NULL", "UNDEFINED", "FALSE", "[OBJECT OBJECT]")) else fp_str
+
+    if not uploaded_file and not file_path:
+        return Response(
+            {"status": "error", "detail": "No XML or PDF file provided."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    include_images = str(request.data.get("include_images", "true")).lower() in ("true", "1", "yes")
+    include_excel = str(request.data.get("include_excel", "true")).lower() in ("true", "1", "yes")
+
+    tmp_path = None
+    try:
+        if uploaded_file:
+            orig_name = uploaded_file.name
+            tmp_path = _save_temp_file(uploaded_file)
+            if companion_file and orig_name.lower().endswith(".xml"):
+                temp_dir = os.path.dirname(tmp_path)
+                xml_stem = os.path.splitext(os.path.basename(tmp_path))[0]
+                comp_dest = os.path.join(temp_dir, f"{xml_stem}.pdf")
+                with open(comp_dest, "wb") as cf:
+                    for chunk in companion_file.chunks():
+                        cf.write(chunk)
+        else:
+            orig_name = os.path.basename(file_path)
+            tmp_path = file_path
+            if not os.path.exists(tmp_path):
+                return Response(
+                    {"status": "error", "detail": f"File not found: {tmp_path}"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+        result = run_appraisal_guard_audit(
+            tmp_path,
+            original_filename=orig_name,
+            include_images=include_images,
+            include_excel=include_excel,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+    except FileNotFoundError as fnf_err:
+        return Response({"status": "error", "detail": str(fnf_err)}, status=status.HTTP_404_NOT_FOUND)
+    except Exception as exc:
+        traceback.print_exc()
+        return Response({"status": "error", "detail": str(exc)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        if uploaded_file and tmp_path and os.path.exists(tmp_path):
+            shutil.rmtree(os.path.dirname(tmp_path), ignore_errors=True)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@parser_classes([JSONParser, FormParser, MultiPartParser])
+def bulk_delete_reports_view(request):
+    """Permanently deletes selected saved reports or clears all reports from SQLite & MongoDB."""
+    action = request.data.get("action", "delete_selected")
+    selected_ids = request.data.get("selected_ids") or []
+    if isinstance(selected_ids, str):
+        selected_ids = [s.strip() for s in selected_ids.split(",") if s.strip()]
+
+    deleted_count = 0
+    if action == "clear_all":
+        all_ids = list(AppraisalReport.objects.values_list("id", flat=True))
+        for rid in all_ids:
+            try:
+                from .mongo_db import mongo_delete_report
+                mongo_delete_report(str(rid))
+            except Exception:
+                pass
+        deleted_count, _ = AppraisalReport.objects.all().delete()
+        return Response({"status": "success", "deleted_count": deleted_count}, status=status.HTTP_200_OK)
+
+    for rid in selected_ids:
+        try:
+            from .mongo_db import mongo_delete_report
+            mongo_delete_report(str(rid))
+        except Exception:
+            pass
+        try:
+            cnt, _ = AppraisalReport.objects.filter(pk=rid).delete()
+            deleted_count += cnt
+        except Exception:
+            pass
+
+    return Response({"status": "success", "deleted_count": deleted_count}, status=status.HTTP_200_OK)

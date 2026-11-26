@@ -24,13 +24,15 @@ import {
   DialogTitle,
   Select,
   MenuItem,
-  Chip
+  Chip,
+  Checkbox
 } from '@mui/material';
 import { useNavigate } from 'react-router-dom';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import { API_BASE_URL } from '../Subject/utils/utils.js';
 import SearchIcon from '@mui/icons-material/Search';
 import DeleteIcon from '@mui/icons-material/Delete';
+import DeleteSweepIcon from '@mui/icons-material/DeleteSweep';
 import PremiumLogo from '../auth/logo';
 
 const History = () => {
@@ -43,6 +45,9 @@ const History = () => {
   const [openDeleteConfirm, setOpenDeleteConfirm] = useState(false);
   const [reportToDelete, setReportToDelete] = useState(null);
   const [processingId, setProcessingId] = useState(null);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [bulkConfirmAction, setBulkConfirmAction] = useState(null);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const [filters, setFilters] = useState({
     file_name: '',
     user_name: '',
@@ -265,6 +270,63 @@ const History = () => {
     return matchesSearch && matchesFilters;
   });
 
+  const allFilteredSelected =
+    filteredReports.length > 0 &&
+    filteredReports.every((r) => selectedIds.includes(r.id));
+
+  const someFilteredSelected =
+    filteredReports.some((r) => selectedIds.includes(r.id)) && !allFilteredSelected;
+
+  const handleToggleSelectAll = () => {
+    if (allFilteredSelected) {
+      const visibleSet = new Set(filteredReports.map((r) => r.id));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      const next = new Set(selectedIds);
+      filteredReports.forEach((r) => next.add(r.id));
+      setSelectedIds(Array.from(next));
+    }
+  };
+
+  const handleToggleSelectOne = (id) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleBulkDeleteConfirm = async () => {
+    if (!bulkConfirmAction) return;
+    setBulkDeleting(true);
+    setError('');
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/bulk-delete-reports/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: bulkConfirmAction,
+          selected_ids: bulkConfirmAction === 'delete_selected' ? selectedIds : [],
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || result.status === 'error') {
+        throw new Error(result.detail || 'Bulk delete failed.');
+      }
+      if (bulkConfirmAction === 'clear_all') {
+        setReports([]);
+        setSelectedIds([]);
+      } else {
+        const deletedSet = new Set(selectedIds);
+        setReports((prev) => prev.filter((r) => !deletedSet.has(r.id)));
+        setSelectedIds([]);
+      }
+      setBulkConfirmAction(null);
+    } catch (err) {
+      setError(err?.message || 'Failed to delete selected reports.');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: '#f0f2f5', py: 8 }}>
       <Container maxWidth="lg">
@@ -323,9 +385,36 @@ const History = () => {
         </Box>
 
         {!loading && (
-          <Typography variant="subtitle2" sx={{ mb: 2, color: 'text.secondary', textAlign: 'left', display: 'block', textTransform: 'uppercase', fontWeight: 600, }}>
-            Total Files: {filteredReports.length}
-          </Typography>
+          <Box sx={{ mb: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 1.5 }}>
+            <Typography variant="subtitle2" sx={{ color: 'text.secondary', textTransform: 'uppercase', fontWeight: 600 }}>
+              Total Files: {filteredReports.length}
+              {selectedIds.length > 0 ? ` • Selected: ${selectedIds.length}` : ''}
+            </Typography>
+            <Box sx={{ display: 'flex', gap: 1 }}>
+              <Button
+                variant="outlined"
+                color="error"
+                size="small"
+                startIcon={<DeleteIcon />}
+                disabled={selectedIds.length === 0 || bulkDeleting}
+                onClick={() => setBulkConfirmAction('delete_selected')}
+                sx={{ textTransform: 'none', fontWeight: 600 }}
+              >
+                Delete Selected ({selectedIds.length})
+              </Button>
+              <Button
+                variant="contained"
+                color="error"
+                size="small"
+                startIcon={<DeleteSweepIcon />}
+                disabled={reports.length === 0 || bulkDeleting}
+                onClick={() => setBulkConfirmAction('clear_all')}
+                sx={{ textTransform: 'none', fontWeight: 600 }}
+              >
+                Clear All
+              </Button>
+            </Box>
+          </Box>
         )}
 
         <Paper elevation={3} sx={{ borderRadius: 4, overflow: 'hidden' }}>
@@ -345,6 +434,15 @@ const History = () => {
               <Table sx={{ minWidth: 650 }}>
                 <TableHead sx={{ bgcolor: 'grey.200' }}>
                   <TableRow>
+                    <TableCell padding="checkbox" sx={{ py: 2 }}>
+                      <Checkbox
+                        size="small"
+                        checked={allFilteredSelected}
+                        indeterminate={someFilteredSelected}
+                        onChange={handleToggleSelectAll}
+                        inputProps={{ 'aria-label': 'select all reports' }}
+                      />
+                    </TableCell>
                     <TableCell sx={{ fontWeight: 'bold', py: 2 }}>File Name</TableCell>
                     <TableCell sx={{ fontWeight: 'bold', py: 2 }}>User</TableCell>
                     <TableCell sx={{ fontWeight: 'bold', py: 2 }}>Date Processed</TableCell>
@@ -353,6 +451,7 @@ const History = () => {
                     {isAdmin && <TableCell sx={{ fontWeight: 'bold', py: 2 }}>Actions</TableCell>}
                   </TableRow>
                   <TableRow>
+                    <TableCell sx={{ p: 1 }} />
                     <TableCell sx={{ p: 1 }}>
                       <TextField
                         size="small"
@@ -392,10 +491,18 @@ const History = () => {
                 </TableHead>
                 <TableBody>
                   {filteredReports.length === 0 && (
-                    <TableRow><TableCell colSpan={isAdmin ? 6 : 5} align="center" sx={{ py: 3 }}>No matching records found</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={isAdmin ? 7 : 6} align="center" sx={{ py: 3 }}>No matching records found</TableCell></TableRow>
                   )}
                   {filteredReports.map((report) => (
-                    <TableRow key={report.id} hover sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
+                    <TableRow key={report.id} hover selected={selectedIds.includes(report.id)} sx={{ '&:last-child td, &:last-child th': { border: 0 } }}>
+                      <TableCell padding="checkbox">
+                        <Checkbox
+                          size="small"
+                          checked={selectedIds.includes(report.id)}
+                          onChange={() => handleToggleSelectOne(report.id)}
+                          inputProps={{ 'aria-label': `select ${report.file_name || report.id}` }}
+                        />
+                      </TableCell>
                       <TableCell component="th" scope="row" sx={{ fontWeight: 500, width: '25%' }}>
                         {processingId === report.id ? (
                           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -474,6 +581,36 @@ const History = () => {
           <Button onClick={handleCloseDeleteConfirm}>Cancel</Button>
           <Button onClick={handleDeleteConfirm} color="error" autoFocus>
             Delete
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(bulkConfirmAction)}
+        onClose={() => !bulkDeleting && setBulkConfirmAction(null)}
+      >
+        <DialogTitle>
+          {bulkConfirmAction === 'clear_all' ? 'Clear All Review History' : 'Delete Selected Reports'}
+        </DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            {bulkConfirmAction === 'clear_all'
+              ? `Are you sure you want to permanently delete ALL ${reports.length} saved report(s) from the database? This action cannot be undone.`
+              : `Are you sure you want to permanently delete ${selectedIds.length} selected report(s)? This action cannot be undone.`}
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button disabled={bulkDeleting} onClick={() => setBulkConfirmAction(null)}>
+            Cancel
+          </Button>
+          <Button
+            onClick={handleBulkDeleteConfirm}
+            color="error"
+            variant="contained"
+            disabled={bulkDeleting}
+            autoFocus
+          >
+            {bulkDeleting ? 'Deleting...' : 'Confirm Delete'}
           </Button>
         </DialogActions>
       </Dialog>

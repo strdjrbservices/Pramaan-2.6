@@ -32,6 +32,8 @@ urlpatterns = [
     path('extract-hud-ocr/', views.extract_hud_ocr_view, name='extract_hud_ocr'),
     path('extract-maps/', views.extract_maps_view, name='extract_maps'),
     path('extract-sketch-base64/', views.extract_sketch_base64_view, name='extract_sketch_base64'),
+    path('appraisal-guard-audit/', views.appraisal_guard_audit_view, name='appraisal_guard_audit'),
+    path('bulk-delete-reports/', views.bulk_delete_reports_view, name='bulk_delete_reports'),
 
     path('save-report/', views.SaveReportView.as_view(), name='save-report'),
 
